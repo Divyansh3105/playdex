@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { scanAll } from '../scan.mjs';
-import { makeSteam, makeEpic, epicItem, makeGog } from './fixtures.mjs';
+import { makeSteam, makeEpic, epicItem, makeGog, appInfoShard, makeEpicCache } from './fixtures.mjs';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'playdex-fixture-'));
 const paths = {
@@ -132,9 +132,45 @@ test('cross-store duplicates', () => {
 
 test('a missing launcher only affects its own store', async () => {
   const r = await scanAll(path.join(tmp, 'appdata'), { ...paths, epic: path.join(tmp, 'nope') });
-  assert.ok(r.errors.epic);
+  assert.equal(r.errors.epic, 'Epic Games Launcher not found');
   assert.equal(r.games.filter(g => g.store === 'steam').length, 5);
   assert.equal(r.games.filter(g => g.store === 'gog').length, 4);
+});
+
+test('Steam\'s sharded app cache is read in place of a stale appinfo.vdf', async () => {
+  const steam = path.join(tmp, 'ShardedSteam');
+  makeSteam(steam, [{ id: 200, name: 'Old Name', type: 'Game' }, { id: 201, name: 'Other', type: 'Game' }]);
+  const dir = path.join(steam, 'appcache/appinfo');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'appinfo_00.vdf'), appInfoShard([[200, 'New Name', 'Game']]));
+  fs.writeFileSync(path.join(dir, 'appinfo_01.vdf'), appInfoShard([[201, 'Other', 'Game']]));
+  const r = await scanAll(path.join(tmp, 'appdata'), { ...paths, steam });
+  assert.equal(r.errors.steam, undefined);
+  assert.deepEqual(r.games.filter(g => g.store === 'steam').map(g => g.title), ['New Name', 'Other']);
+});
+
+test('the newer Epic launcher\'s cache is read in place of an old catcache.bin, for the latest account', async () => {
+  const epicCache = path.join(tmp, 'eglv2');
+  makeEpicCache(epicCache, 'aaaa', [{ item: epicItem('n9', 'Other Account Game'), appName: 'x' }]);
+  const old = new Date(2020, 0, 1);
+  fs.utimesSync(path.join(epicCache, 'cache/prod/account/aaaa/library-cache.json'), old, old);
+  makeEpicCache(epicCache, 'bbbb', [
+    { item: epicItem('n1', 'Who Is It?', { description: 'Can you tell?' }), appName: 'RealApp' },
+    { item: epicItem('n2', 'Some DLC', { mainGameItem: { id: 'n1' } }), appName: 'Dlc' },
+  ]);
+  const r = await scanAll(path.join(tmp, 'appdata'), { ...paths, epicCache });
+  const epic = r.games.filter(g => g.store === 'epic');
+  assert.deepEqual(epic.map(g => g.title), ['Who Is It?']); // real question marks are kept
+  assert.equal(epic[0].info.description, 'Can you tell?');
+  assert.match(epic[0].launch[1], /nsn1%3An1%3ARealApp\?/);
+  assert.equal(r.errors.epic, undefined);
+});
+
+test('a newer Epic launcher that has not loaded a library yet says so', async () => {
+  const epicCache = path.join(tmp, 'eglv2-empty');
+  fs.mkdirSync(epicCache);
+  const r = await scanAll(path.join(tmp, 'appdata'), { ...paths, epic: path.join(tmp, 'nope'), epicCache });
+  assert.match(r.errors.epic, /sign in/);
 });
 
 test('a broken config.json is reported and ignored', async () => {

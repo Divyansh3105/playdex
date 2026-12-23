@@ -29,7 +29,7 @@ test('Steam playtime and last played from localconfig.vdf', () => {
   assert.equal(steamPlaytimes('').size, 0);
 });
 import { plainText, exactHit } from './details.mjs';
-import { appInfoFile } from './tests/fixtures.mjs';
+import { appInfoFile, appInfoShard } from './tests/fixtures.mjs';
 
 test('Steam description text: tags stripped, entities decoded, junk left alone', () => {
   assert.equal(plainText('Rock &amp; roll &quot;hero&quot; &#39;s <b>best</b> &#x2014; ever'), `Rock & roll "hero" 's best — ever`);
@@ -55,6 +55,12 @@ test('reads name and type from Steam appinfo.vdf', () => {
   });                                                                   // unwanted app 7 skipped
   assert.throws(() => parseAppInfo(Buffer.alloc(16), new Set()), /unsupported/);
   assert.throws(() => parseAppInfo(buf.subarray(0, buf.length - 3), new Set(['205930'])), /truncated/);
+});
+
+test('reads name and type from a sharded Steam app cache file', () => {
+  const buf = appInfoShard([[205930, 'Hitman: Sniper Challenge', 'Game'], [431960, 'Wallpaper Engine', 'Application']], 4);
+  assert.deepEqual(Object.fromEntries(parseAppInfo(buf, new Set(['431960']))), { 431960: { name: 'Wallpaper Engine', type: 'Application' } });
+  assert.throws(() => parseAppInfo(buf.subarray(0, buf.length - 3), new Set(['431960'])), /truncated/);
 });
 
 test('only exact launcher URI shapes are launchable', () => {

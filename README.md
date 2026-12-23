@@ -80,8 +80,8 @@ and on PCs with **Smart App Control** turned on Windows blocks it entirely. Use 
 
 | Store | Owned games | Installed games |
 |---|---|---|
-| Steam | `appcache/librarycache` folders plus the account's `userdata/<id>/config/librarycache` (Steam clears the first and refills it as you browse); name + type from Steam's own `appcache/appinfo.vdf`. A Steam Web API key in Settings gives the exact list | `steamapps/appmanifest_*.acf` |
-| Epic | `C:\ProgramData\Epic\EpicGamesLauncher\Data\Catalog\catcache.bin` | `...\Data\Manifests\*.item` |
+| Steam | `appcache/librarycache` folders plus the account's `userdata/<id>/config/librarycache` (Steam clears the first and refills it as you browse); name + type from Steam's own app cache (`appcache/appinfo/` shards, or `appcache/appinfo.vdf` on older clients). A Steam Web API key in Settings gives the exact list | `steamapps/appmanifest_*.acf` |
+| Epic | `%LOCALAPPDATA%\com.epicgames.eglv2\cache\prod` (older launchers: `C:\ProgramData\Epic\EpicGamesLauncher\Data\Catalog\catcache.bin`) | `...\Data\Manifests\*.item` |
 | GOG | Galaxy's `galaxy-2.0.db` (copied to temp before reading) | same DB |
 
 **Counting** matches what each launcher's library shows:
@@ -118,7 +118,7 @@ to work through your backlog.
 |---|---|
 | Steam | `userdata/<account>/config/localconfig.vdf` (the account matching your Steam ID) |
 | GOG | Galaxy's `GameTimes` and `LastPlayedDates` tables |
-| Epic | Not available: Epic keeps it only in its encrypted account data, so Epic games show no playtime |
+| Epic | Not read yet, so Epic games show no playtime |
 
 ## Favorites, hidden games and tags
 

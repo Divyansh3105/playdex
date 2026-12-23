@@ -28,6 +28,32 @@ export function appInfoFile(apps) {
 }
 
 /**
+ * One shard of the newer sharded cache (appcache/appinfo/appinfo_XX.vdf): 44-byte header, 80-byte index entries,
+ * string table, then per app a 20-byte hash and binary KeyValues. `pad`: extra index bytes, as some real shards have.
+ */
+export function appInfoShard(apps, pad = 0) {
+  const strings = ['appinfo', 'common', 'name', 'type'];
+  const u32 = n => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+  const key = k => u32(strings.indexOf(k));
+  const str = (k, v) => Buffer.concat([Buffer.from([1]), key(k), Buffer.from(v + '\0')]);
+  const blobs = apps.map(([, name, type]) => Buffer.concat([
+    Buffer.alloc(20), Buffer.from([0]), key('appinfo'), Buffer.from([0]), key('common'),
+    str('name', name), str('type', type), Buffer.from([8, 8, 8]),
+  ]));
+  let at = 0;
+  const index = Buffer.concat([...apps.map(([id], i) => {
+    const e = Buffer.alloc(80);
+    e.writeUInt32LE(id, 0); e.writeUInt32LE(at, 4); e.writeUInt32LE(blobs[i].length, 8);
+    at += blobs[i].length;
+    return e;
+  }), Buffer.alloc(pad)]);
+  const table = Buffer.from(strings.map(s => s + '\0').join(''));
+  const head = Buffer.alloc(44);
+  [0x0756442a, 1, 0, 256, apps.length, index.length, strings.length, table.length, at].forEach((n, i) => head.writeUInt32LE(n, i * 4));
+  return Buffer.concat([head, index, table, ...blobs]);
+}
+
+/**
  * Steam folder. apps: { id, name, type, inLibrary = true, opened?, installed?: { size }, playtime?, lastPlayed? (unix s) }.
  * inLibrary: has library art cached; opened: has a file in the account's librarycache (its page was opened).
  * An app with no `type` is left out of appinfo.vdf (Steam has no info for it).
@@ -56,6 +82,22 @@ export function makeSteam(root, apps, accountId = 12345) {
 export function makeEpic(dir, items, installs = []) {
   write(path.join(dir, 'Catalog/catcache.bin'), Buffer.from(JSON.stringify(items)).toString('base64'));
   installs.forEach((m, i) => write(path.join(dir, `Manifests/${i}.item`), JSON.stringify(m)));
+}
+
+/**
+ * Data folder of the newer per-user Epic launcher (com.epicgames.eglv2): a library file per signed-in account and a
+ * shared catalog cache. games: { item: catalog entry, appName }.
+ */
+export function makeEpicCache(dir, account, games) {
+  write(path.join(dir, `cache/prod/account/${account}/library-cache.json`), JSON.stringify({
+    items: games.map(({ item, appName }) => ({
+      appId: { namespaceId: item.namespace, itemId: item.id, appName }, recordType: 'APPLICATION', title: item.title, owned: true,
+    })),
+  }));
+  const file = path.join(dir, 'cache/prod/catalog-cache.json');
+  const items = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).items : {};
+  for (const { item } of games) items[item.id] = { item };
+  write(file, JSON.stringify({ items }));
 }
 
 /** An Epic catalog entry with sensible defaults. */

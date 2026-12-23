@@ -76,20 +76,23 @@ function readJson(file) {
   catch { return null; } // corrupt file
 }
 
-// Steam's own app database, appcache/appinfo.vdf: name + type ("Game", "DLC", "Application", "Tool"…) for every
-// app it knows, including delisted ones the store API no longer returns. Binary KeyValues, format v29
-// (key names live in a string table at the end of the file). Returns appid -> { name, type } for `wanted` ids.
+// Steam's own app database: name + type ("Game", "DLC", "Application", "Tool"…) for every app it knows, including
+// delisted ones the store API no longer returns. Binary KeyValues with key names in a string table. Two layouts:
+// one appcache/appinfo.vdf (older clients, table at the end) or appcache/appinfo/appinfo_XX.vdf shards (table
+// after a per-app index). Returns appid -> { name, type } for the `wanted` ids in this file.
 export function parseAppInfo(buf, wanted) {
   const magic = buf.readUInt32LE(0);
-  if (magic !== 0x07564429) throw new Error(`unsupported appinfo.vdf format 0x${magic.toString(16)}`);
-  const tableAt = Number(buf.readBigUInt64LE(8));
+  if (magic !== 0x07564429 && magic !== 0x0756442a) throw new Error(`unsupported appinfo.vdf format 0x${magic.toString(16)}`);
+  const sharded = magic === 0x0756442a;
   const cstr = pos => { // NUL-terminated string -> [text, next position]
     const end = buf.indexOf(0, pos);
     if (end < 0) throw new Error('appinfo.vdf: truncated string');
     return [buf.toString('utf8', pos, end), end + 1];
   };
+  // Shard header: …, app count at 16, index size at 20, string count at 24, string table size at 28; index from 44.
+  const tableAt = sharded ? 44 + buf.readUInt32LE(20) : Number(buf.readBigUInt64LE(8));
   const strings = [];
-  for (let n = buf.readUInt32LE(tableAt), p = tableAt + 4, s; n--; ) { [s, p] = cstr(p); strings.push(s); }
+  for (let n = buf.readUInt32LE(sharded ? 24 : tableAt), p = sharded ? tableAt : tableAt + 4, s; n--; ) { [s, p] = cstr(p); strings.push(s); }
 
   // Object.create(null): keys come from a file that may be writable by other users, so no __proto__ tricks.
   const readKV = pos => {
@@ -111,15 +114,28 @@ export function parseAppInfo(buf, wanted) {
   };
 
   const apps = new Map();
+  const add = (appid, pos) => {
+    const common = readKV(pos).appinfo?.common;
+    if (common) apps.set(appid, { name: common.name, type: common.type });
+  };
+  if (sharded) {
+    const dataAt = tableAt + buf.readUInt32LE(28);
+    for (let i = 0, n = buf.readUInt32LE(16); i < n; i++) {
+      const entry = 44 + i * 80; // appid, offset into the data, size, then metadata we don't need
+      const appid = String(buf.readUInt32LE(entry));
+      if (!wanted.has(appid)) continue;
+      const at = dataAt + buf.readUInt32LE(entry + 4);
+      if (at + buf.readUInt32LE(entry + 8) > buf.length) throw new Error('appinfo.vdf: truncated shard');
+      add(appid, at + 20); // a 20-byte hash comes before the KeyValues
+    }
+    return apps;
+  }
   // Entry: appid, size, then 60 bytes of header (state, update time, token, 2 hashes, change number), then KeyValues.
   for (let off = 16; off < tableAt; ) {
     const appid = String(buf.readUInt32LE(off));
     if (appid === '0') break;
     const size = buf.readUInt32LE(off + 4);
-    if (wanted.has(appid)) {
-      const common = readKV(off + 68).appinfo?.common;
-      if (common) apps.set(appid, { name: common.name, type: common.type });
-    }
+    if (wanted.has(appid)) add(appid, off + 68);
     off += 8 + size;
   }
   return apps;
@@ -190,6 +206,14 @@ async function steamOwnedViaApi(root, { steamApiKey, steamId }) {
   return new Map(games.map(g => [String(g.appid), g.name]));
 }
 
+// Newer Steam clients use the shard folder and drop appinfo.vdf, so a leftover one would be stale.
+function readAppInfo(root, wanted) {
+  const dir = path.join(root, 'appcache/appinfo');
+  const shards = fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => /^appinfo_[0-9a-f]{2}\.vdf$/i.test(f)) : [];
+  const files = shards.length ? shards.map(f => path.join(dir, f)) : [path.join(root, 'appcache/appinfo.vdf')];
+  return new Map(files.flatMap(f => [...parseAppInfo(fs.readFileSync(f), wanted)]));
+}
+
 // Without a key: Steam keeps a library-art folder per app in your library (appcache/librarycache), but it clears
 // that cache and refills it only as you browse. So also read the account's own librarycache, a file per app you've
 // opened, which it keeps. Together they match Steam's library; appinfo.vdf says which apps are games.
@@ -198,7 +222,7 @@ function steamOwnedFromCache(root, installed, userDir) {
   const appIds = dir => (dir && fs.existsSync(dir) ? fs.readdirSync(dir).map(n => n.match(/^\d+/)?.[0]).filter(Boolean) : []);
   const ids = [...new Set([...installed.keys(), ...appIds(path.join(root, 'appcache/librarycache')),
     ...appIds(userDir && path.join(userDir, 'config/librarycache'))])];
-  const info = parseAppInfo(fs.readFileSync(path.join(root, 'appcache/appinfo.vdf')), new Set(ids));
+  const info = readAppInfo(root, new Set(ids));
   return new Map(ids
     // Same as Steam's library list: games and applications (e.g. Wallpaper Engine); no DLC, tools or configs
     .filter(id => ['game', 'application'].includes(info.get(id)?.type?.toLowerCase()))
@@ -275,7 +299,24 @@ async function scanSteam(notes, root) {
 
 // ---------- Epic ----------
 
-function scanEpic(notes, base) {
+// The newer per-user launcher (com.epicgames.eglv2): the account's library names what is owned, a shared catalog cache
+// describes it. Returns entries shaped like catcache.bin's, or null if that launcher hasn't saved a library here.
+function epicLibrary(notes, dir) {
+  const accounts = dir && path.join(dir, 'cache/prod/account');
+  if (!accounts || !fs.existsSync(accounts)) return null;
+  const latest = fs.readdirSync(accounts).map(a => path.join(accounts, a, 'library-cache.json'))
+    .filter(f => fs.existsSync(f)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0];
+  if (!latest || !fs.existsSync(path.join(dir, 'cache/prod/catalog-cache.json'))) return null;
+  const json = f => JSON.parse(fs.readFileSync(f, 'utf8')).items;
+  const library = json(latest), catalog = json(path.join(dir, 'cache/prod/catalog-cache.json'));
+  if (!Array.isArray(library) || !catalog) throw new Error('Epic library cache is in a format Playdex does not know');
+  const owned = library.filter(l => l.owned !== false);
+  const known = owned.filter(l => catalog[l.appId?.itemId]?.item);
+  if (known.length < owned.length) notes.push(`Epic: ${owned.length - known.length} games have no details yet; open the Epic launcher to load them.`);
+  return known.map(l => ({ ...catalog[l.appId.itemId].item, title: l.title, releaseInfo: [{ appId: l.appId.appName }] }));
+}
+
+function scanEpic(notes, base, cacheDir) {
   const installed = new Map(); // catalog item id -> { size, dir }
   const manifests = path.join(base, 'Manifests');
   if (fs.existsSync(manifests)) {
@@ -284,8 +325,17 @@ function scanEpic(notes, base) {
       installed.set(m.CatalogItemId, { size: bytes(m.InstallSize), dir: m.InstallLocation });
     }
   }
-  // catcache.bin = base64 JSON of the catalog entries for your library
-  const catalog = JSON.parse(Buffer.from(fs.readFileSync(path.join(base, 'Catalog/catcache.bin'), 'utf8'), 'base64').toString('utf8'));
+  // ponytail: installs come only from the old launcher's Manifests; where the newer one records them is unknown until
+  // there is an installed game to look at, so those show as not installed.
+  const cached = epicLibrary(notes, cacheDir);
+  const legacy = !cached;
+  // Older launchers: catcache.bin = base64 JSON of the catalog entries for your library
+  const catcache = path.join(base, 'Catalog/catcache.bin');
+  if (legacy && !fs.existsSync(catcache)) {
+    throw new Error(fs.existsSync(base) || (cacheDir && fs.existsSync(cacheDir))
+      ? 'Epic library not loaded yet; open the Epic launcher and sign in' : 'Epic Games Launcher not found');
+  }
+  const catalog = cached ?? JSON.parse(Buffer.from(fs.readFileSync(catcache, 'utf8'), 'base64').toString('utf8'));
   return catalog
     // Same as Epic's Library tab: games plus creator/mod kits (filed as engines + applications, e.g.
     // "Hogwarts Legacy Creator Kit"). Not DLC (has a main game), Unreal Engine (engines only) or Twinmotion (software).
@@ -296,15 +346,15 @@ function scanEpic(notes, base) {
     .map(i => {
       const img = ['DieselGameBoxTall', 'DieselGameBox', 'Thumbnail'].map(t => i.keyImages?.find(k => k.type === t)).find(Boolean);
       // Same "?" damage inside words: "You?re" -> "You’re". Many entries only repeat the title; skip those.
-      const description = i.description?.replace(/(?<=\w)\?(?=\w)/g, '’').replace(/(?<=\w)\?(?=[\s:.,]|$)/g, '');
+      const description = legacy ? i.description?.replace(/(?<=\w)\?(?=\w)/g, '’').replace(/(?<=\w)\?(?=[\s:.,]|$)/g, '') : i.description;
       return {
         info: { description: description && description !== i.title ? description : undefined,
           developers: i.developer ? [i.developer] : undefined },
         // Epic's cache stores ™/® as a literal "?" ("Apex Legends?"), so drop "?" glued to the end of a word
         // ponytail: also eats a real trailing "?" in a title; rare enough to ignore
-        id: `epic:${i.id}`, store: 'epic', title: i.title.replace(/(?<=\w)\?(?=[\s:]|$)/g, ''), installed: installed.has(i.id),
+        id: `epic:${i.id}`, store: 'epic', title: legacy ? i.title.replace(/(?<=\w)\?(?=[\s:]|$)/g, '') : i.title, installed: installed.has(i.id),
         size: installed.get(i.id)?.size, drive: driveOf(installed.get(i.id)?.dir),
-        playtime: null, // Epic keeps playtime only in its encrypted account data
+        playtime: null, // not read yet
         cover: img && `${img.url}?w=360&h=480&resize=1`,
         launch: uriLaunch(`com.epicgames.launcher://apps/${i.namespace}%3A${i.id}%3A${i.releaseInfo?.[0]?.appId}?action=launch&silent=true`),
         uninstall: installed.has(i.id) ? uriLaunch('com.epicgames.launcher://store/library') : null,
@@ -370,12 +420,17 @@ function scanGog(notes, src, galaxyExe) {
 
 // ---------- all ----------
 
-/** Where each launcher keeps its data on this PC. Tests pass their own sample folders instead. */
+/**
+ * Where each launcher keeps its data on this PC. Tests pass their own sample folders instead.
+ * @returns {{ steam: string, epic: string, epicCache?: string, gog: string, galaxyExe?: string }}
+ */
 export function defaultPaths() {
   const galaxyDir = regValue('HKLM\\SOFTWARE\\WOW6432Node\\GOG.com\\GalaxyClient\\paths', 'client');
   return {
     steam: regValue('HKCU\\Software\\Valve\\Steam', 'SteamPath') ?? 'C:/Program Files (x86)/Steam',
     epic: 'C:/ProgramData/Epic/EpicGamesLauncher/Data',
+    epicCache: regValue('HKCU\\Software\\Epic Games\\EpicGamesLauncher', 'AppDataPath')
+      ?? path.join(os.homedir(), 'AppData/Local/com.epicgames.eglv2'),
     gog: 'C:/ProgramData/GOG.com/Galaxy/storage/galaxy-2.0.db',
     // HKLM is admin-only, so the Galaxy exe location is trusted (unlike Galaxy's database).
     galaxyExe: galaxyDir && path.join(galaxyDir, 'GalaxyClient.exe'),
@@ -387,7 +442,7 @@ export async function scanAll(dir, paths = defaultPaths()) {
   const games = [], errors = {}, notes = [];
   const scans = {
     steam: () => scanSteam(notes, paths.steam),
-    epic: () => scanEpic(notes, paths.epic),
+    epic: () => scanEpic(notes, paths.epic, paths.epicCache),
     gog: () => scanGog(notes, paths.gog, paths.galaxyExe),
   };
   for (const [store, scan] of Object.entries(scans)) {
